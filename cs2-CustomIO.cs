@@ -1,699 +1,167 @@
-using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using Microsoft.Extensions.Logging;
 using SwiftlyS2.Shared;
 using SwiftlyS2.Shared.Convars;
 using SwiftlyS2.Shared.Events;
-using SwiftlyS2.Shared.GameEventDefinitions;
-using SwiftlyS2.Shared.Memory;
-using SwiftlyS2.Shared.Misc;
-using SwiftlyS2.Shared.GameHooks;
-using SwiftlyS2.Shared.Natives;
 using SwiftlyS2.Shared.Plugins;
-using SwiftlyS2.Shared.SchemaDefinitions;
 
 namespace CustomIO;
 
-[PluginMetadata(Id = "CS2 CustomIO For SW2", Version = "1.8", Name = "CustomIO SW2", Author = "DarkerZ & LynchMus", Description = "Fixes missing keyvalues from CSS/CS:GO", Website = "https://github.com/himenekocn/CS2-CustomIO-For-SW2")]
-public partial class CustomIO(ISwiftlyCore core) : BasePlugin(core)
+[PluginMetadata(
+    Id = "CS2 CustomIO For SW2",
+    Version = "2.0.0",
+    Name = "CustomIO SW2",
+    Author = "DarkerZ, LynchMus & ZombiEden",
+    Description = "Fixes missing CSS/CS:GO keyvalues and custom inputs via native C++23 extension",
+    Website = "https://github.com/MatthewNeko/CS2-CustomIO-For-SW2")]
+public sealed unsafe class CustomIO(ISwiftlyCore core) : BasePlugin(core)
 {
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate void CEntityIdentity_SetEntityName_Delegate(nint a1, string a2);
-    private static IUnmanagedFunction<CEntityIdentity_SetEntityName_Delegate>? CEntityIdentity_SetEntityName_Func;
+    private const string SharedApiKey = "cs2_customio.api.v1";
+    private const uint ExpectedAbiVersion = 1;
 
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate void CBaseEntity_SetGravityScale_Delegate(nint a1, float a2);
-    private static IUnmanagedFunction<CBaseEntity_SetGravityScale_Delegate>? CBaseEntity_SetGravityScale_Func;
+    private const string SigSetEntityName = "CEntityInstance::SetEntityName";
+    private const string SigSetGravityScale = "CBaseEntity::SetGravityScale";
+    private const string SigSetMoveType = "CBaseEntity::SetMoveType";
 
-    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    private delegate void ProcessMovement_Delegate(nint a1, nint a2);
-    private static IUnmanagedFunction<ProcessMovement_Delegate>? ProcessMovement_Func;
-    private Guid? ProcessMovement_HookId;
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CustomIoApiV1
+    {
+        public uint AbiVersion;
+        public uint StructSize;
+        public delegate* unmanaged[Cdecl]<void*, void*, void*, int, int> Configure;
+        public delegate* unmanaged[Cdecl]<int, void> SetDebug;
+        public delegate* unmanaged[Cdecl]<void> Shutdown;
+    }
 
-    private Guid? SpawnEvent_HookId;
-
-    private IConVar<bool>? sw_iodebug;
-
-    private ConcurrentDictionary<int, float> pflSpeedMod = [];
-
-    // 断线时玩家对象可能已失效(GetPlayer 返回 null),按 Slot 记录 UserID 以便兜底移除速度修正
-    private readonly ConcurrentDictionary<int, int> _slotUserIds = [];
-
-    private static CCSPlayer_MovementServices _MovementServicesInstance = Helper.AsSchema<CCSPlayer_MovementServices>(0);
+    private IConVar<bool>? _ioDebug;
+    private CustomIoApiV1* _api;
+    private string? _nativePath;
+    private bool _loadedByUs;
 
     public override void Load(bool hotReload)
     {
-        sw_iodebug = Core.ConVar.CreateOrFind("sw_iodebug", "Enable IO Debug", false);
+        _ioDebug = Core.ConVar.CreateOrFind("sw_iodebug", "Enable IO Debug", false);
 
-        var addr = Core.GameData.GetSignature("CEntityInstance::SetEntityName");
-
-        if (addr == IntPtr.Zero)
+        if (!TryResolveRequiredSignature(SigSetEntityName, out nint setEntityName) ||
+            !TryResolveRequiredSignature(SigSetGravityScale, out nint setGravityScale) ||
+            !TryResolveRequiredSignature(SigSetMoveType, out nint setMoveType))
         {
-            Core.Logger.LogError("CEntityInstance::SetEntityName not found");
             return;
         }
 
-        CEntityIdentity_SetEntityName_Func = Core.Memory.GetUnmanagedFunctionByAddress<CEntityIdentity_SetEntityName_Delegate>(addr);
+        string libName = OperatingSystem.IsWindows() ? "cs2_customio.dll" : "cs2_customio.so";
+        string nativePath = Path.GetFullPath(Path.Combine(Core.PluginPath, "native", libName));
 
-        addr = Core.GameData.GetSignature("CBaseEntity::SetGravityScale");
-
-        if (addr == IntPtr.Zero)
+        if (!Core.Extension.HasSharedPointer(SharedApiKey))
         {
-            Core.Logger.LogError("CBaseEntity::SetGravityScale not found");
+            if (!File.Exists(nativePath))
+            {
+                Core.Logger.LogError("Native extension library not found: {Path}", nativePath);
+                return;
+            }
+            if (!Core.Extension.LoadFromPath(nativePath))
+            {
+                Core.Logger.LogError("Failed to load native extension: {Path}", nativePath);
+                return;
+            }
+            _loadedByUs = true;
+            _nativePath = nativePath;
+        }
+
+        if (!TryBindApi(out CustomIoApiV1* api))
+        {
+            CleanupNative();
             return;
         }
 
-        CBaseEntity_SetGravityScale_Func = Core.Memory.GetUnmanagedFunctionByAddress<CBaseEntity_SetGravityScale_Delegate>(addr);
-        addr = Core.GameData.GetSignature("CCSPlayer_MovementServices::ProcessMovement");
-
-        if (addr == IntPtr.Zero)
+        int rc = api->Configure(
+            (void*)setEntityName,
+            (void*)setGravityScale,
+            (void*)setMoveType,
+            _ioDebug.Value ? 1 : 0);
+        if (rc != 0)
         {
-            Core.Logger.LogError("CCSPlayer_MovementServices::ProcessMovement not found");
+            Core.Logger.LogError("Native extension configure failed (rc={Code}).", rc);
+            CleanupNative();
             return;
         }
-        ProcessMovement_Func = Core.Memory.GetUnmanagedFunctionByAddress<ProcessMovement_Delegate>(addr);
-        ProcessMovement_HookId = ProcessMovement_Func.AddHook(ProcessMovementHook);
 
-        Core.GameHooks.Entities.AcceptInput.Pre += OnAcceptInputPre;
-        Core.Event.OnClientPutInServer += OnClientPutInServer;
-        Core.Event.OnClientDisconnected += OnClientDisconnected;
-
-        SpawnEvent_HookId = Core.GameEvent.HookPost<EventPlayerSpawn>(OnPlayerSpawn);
-
-        pflSpeedMod.Clear();
-        _slotUserIds.Clear();
+        _api = api;
+        Core.Event.OnConVarValueChanged += OnConVarValueChanged;
     }
 
     public override void Unload()
     {
-        if (ProcessMovement_HookId != null)
-            ProcessMovement_Func?.RemoveHook(ProcessMovement_HookId.Value);
-
-        Core.GameHooks.Entities.AcceptInput.Pre -= OnAcceptInputPre;
-        Core.Event.OnClientPutInServer -= OnClientPutInServer;
-        Core.Event.OnClientDisconnected -= OnClientDisconnected;
-
-        if (SpawnEvent_HookId != null)
-            Core.GameEvent.Unhook(SpawnEvent_HookId.Value);
-
-        pflSpeedMod.Clear();
-        _slotUserIds.Clear();
+        Core.Event.OnConVarValueChanged -= OnConVarValueChanged;
+        CleanupNative();
     }
 
-    private ProcessMovement_Delegate ProcessMovementHook(Func<ProcessMovement_Delegate> func)
+    private bool TryResolveRequiredSignature(string name, out nint address)
     {
-        return (a1, a2) =>
-        {
-            _MovementServicesInstance.DangerouslySetAddress(a1);
-            if (!_MovementServicesInstance.IsValid)
-            {
-                func()(a1, a2);
-                return;
-            }
+        if (Core.GameData.TryGetSignature(name, out address) && address != 0)
+            return true;
 
-            var pawn = _MovementServicesInstance.Pawn;
-            if (pawn == null || !pawn.IsValid)
-            {
-                func()(a1, a2);
-                return;
-            }
-
-            var player = Core.PlayerManager.GetPlayerFromPawn(pawn);
-            if (player == null || !player.IsValid)
-            {
-                func()(a1, a2);
-                return;
-            }
-
-            if (!pflSpeedMod.TryGetValue(player.UserID, out var speedMod))
-                pflSpeedMod[player.UserID] = speedMod = 1.0f;
-
-            if (speedMod == 1.0f)
-            {
-                func()(a1, a2);
-                return;
-            }
-
-            float flStoreFrametime = Core.Engine.GlobalVars.FrameTime;
-            Core.Engine.GlobalVars.FrameTime *= speedMod;
-            func()(a1, a2);
-            Core.Engine.GlobalVars.FrameTime = flStoreFrametime;
-        };
+        Core.Logger.LogError("Missing or unresolved gamedata signature '{Name}'.", name);
+        address = 0;
+        return false;
     }
 
-    private void OnClientDisconnected(IOnClientDisconnectedEvent @event)
+    private bool TryBindApi(out CustomIoApiV1* api)
     {
-        var slot = @event.PlayerId;
-        var player = Core.PlayerManager.GetPlayer(slot);
-        if (player != null && player.Controller.IsValid)
+        api = null;
+        if (!Core.Extension.HasSharedPointer(SharedApiKey))
         {
-            pflSpeedMod.TryRemove(player.UserID, out _);
-        }
-        else if (_slotUserIds.TryGetValue(slot, out var userId))
-        {
-            pflSpeedMod.TryRemove(userId, out _);
+            Core.Logger.LogError("Native extension key '{Key}' is not published.", SharedApiKey);
+            return false;
         }
 
-        _slotUserIds.TryRemove(slot, out _);
+        nint raw = Core.Extension.GetSharedPointer(SharedApiKey);
+        if (raw == 0)
+        {
+            Core.Logger.LogError("Native extension key '{Key}' resolved to null.", SharedApiKey);
+            return false;
+        }
+
+        var candidate = (CustomIoApiV1*)raw;
+        if (candidate->AbiVersion != ExpectedAbiVersion ||
+            candidate->StructSize < (uint)sizeof(CustomIoApiV1) ||
+            candidate->Configure == null ||
+            candidate->SetDebug == null ||
+            candidate->Shutdown == null)
+        {
+            Core.Logger.LogError(
+                "Native extension ABI mismatch (got v{Ver}, size={Size}; expected v{ExpVer}, size>={ExpSize}).",
+                candidate->AbiVersion, candidate->StructSize, ExpectedAbiVersion, sizeof(CustomIoApiV1));
+            return false;
+        }
+
+        api = candidate;
+        return true;
     }
 
-    private void OnClientPutInServer(IOnClientPutInServerEvent @event)
+    private void OnConVarValueChanged(IOnConVarValueChanged e)
     {
-        var slot = @event.PlayerId;
-        var player = Core.PlayerManager.GetPlayer(slot);
-        if (player == null || !player.IsValid)
-        {
+        if (!string.Equals(e.ConVarName, "sw_iodebug", StringComparison.OrdinalIgnoreCase))
             return;
-        }
 
-        _slotUserIds[slot] = player.UserID;
-        pflSpeedMod.TryAdd(player.UserID, 1.0f);
+        var api = _api;
+        if (api is not null && _ioDebug is not null)
+            api->SetDebug(_ioDebug.Value ? 1 : 0);
     }
 
-    private HookResult OnPlayerSpawn(EventPlayerSpawn @event)
+    private void CleanupNative()
     {
-        var player = @event.UserIdPlayer;
-        if (player == null || !player.IsValid)
-        {
-            return HookResult.Continue;
-        }
+        var api = _api;
+        _api = null;
+        if (api is not null && api->Shutdown != null)
+            api->Shutdown();
 
-        _slotUserIds[player.Slot] = player.UserID;
-        pflSpeedMod[player.UserID] = 1.0f;
-        return HookResult.Continue;
-    }
-
-    public void OnAcceptInputPre(ref AcceptInputEntityPreContext ctx)
-    {
-        var input = ctx.Params.InputName;
-        if (string.IsNullOrEmpty(input))
+        if (_loadedByUs && _nativePath is not null)
         {
-            return;
+            string path = _nativePath;
+            _loadedByUs = false;
+            _nativePath = null;
+            Core.Extension.UnloadFromPath(path);
         }
-
-        var ceid = ctx.Params.Identity;
-
-        if (ceid == null || !ceid.IsValid)
-        {
-            return;
-        }
-
-        var cei = ctx.Params.EntityInstance;
-
-        if (cei == null || !cei.IsValid)
-        {
-            return;
-        }
-
-        var activator = ctx.Params.Activator;
-        var value = TryToString(ctx.Params.VariantValue);
-
-        try
-        {
-            if (input.StartsWith("keyvalue", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!string.IsNullOrEmpty(value))
-                {
-                    if (sw_iodebug?.Value == true)
-                        Core.Logger.LogInformation($"[CustomIO]: {input} {value}");
-                    string[] keyvalue = value.Split([' ']);
-                    if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[0]))
-                    {
-                        switch (keyvalue[0].ToLower())
-                        {
-                            case "targetname":
-                                {
-                                    if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]))
-                                    {
-                                        CEntityIdentity_SetEntityName_Func?.Call(ceid.Address, keyvalue[1]);
-                                    }
-                                }
-                                break;
-                            case "origin":
-                                {
-                                    if (keyvalue.Length >= 4 && !string.IsNullOrEmpty(keyvalue[1]) && !string.IsNullOrEmpty(keyvalue[2]) && !string.IsNullOrEmpty(keyvalue[3]))
-                                    {
-                                        if (float.TryParse(keyvalue[1], out float x) && float.TryParse(keyvalue[2], out float y) && float.TryParse(keyvalue[3], out float z))
-                                        {
-                                            x = Math.Clamp(x, -16384.0f, 16384.0f);
-                                            y = Math.Clamp(y, -16384.0f, 16384.0f);
-                                            z = Math.Clamp(z, -16384.0f, 16384.0f);
-                                            cei.As<CBaseEntity>().Teleport(new(x, y, z), null, null);
-                                        }
-                                    }
-                                }
-                                break;
-                            case "angles":
-                                {
-                                    if (keyvalue.Length >= 4 && !string.IsNullOrEmpty(keyvalue[1]) && !string.IsNullOrEmpty(keyvalue[2]) && !string.IsNullOrEmpty(keyvalue[3]))
-                                    {
-                                        if (float.TryParse(keyvalue[1], out float x) && float.TryParse(keyvalue[2], out float y) && float.TryParse(keyvalue[3], out float z))
-                                        {
-                                            x = Math.Clamp(x, -360.0f, 360.0f);
-                                            y = Math.Clamp(y, -360.0f, 360.0f);
-                                            z = Math.Clamp(z, -360.0f, 360.0f);
-                                            cei.As<CBaseEntity>().Teleport(null, new(x, y, z), null);
-                                        }
-                                    }
-                                }
-                                break;
-                            case "max_health":
-                                {
-                                    int iMaxHealth = 100;
-                                    if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]) && int.TryParse(keyvalue[1], out iMaxHealth))
-                                    {
-                                        var entity = cei.As<CBaseEntity>();
-                                        if (entity != null && entity.IsValid)
-                                        {
-                                            entity.MaxHealth = iMaxHealth;
-                                            entity.MaxHealthUpdated();
-                                        }
-                                    }
-                                }
-                                break;
-                            case "health":
-                                {
-                                    int iHealth = 100;
-                                    if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]) && int.TryParse(keyvalue[1], out iHealth))
-                                    {
-                                        var entity = cei.As<CBaseEntity>();
-                                        if (entity != null && entity.IsValid)
-                                        {
-                                            entity.Health = iHealth;
-                                            entity.HealthUpdated();
-                                        }
-                                    }
-                                }
-                                break;
-                            case "movetype":
-                                {
-                                    var player = EntityToPlayer(cei);
-                                    if (player != null && player.IsValid && player.PlayerPawn.Value != null && player.PlayerPawn.Value.IsValid && keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]))
-                                    {
-                                        if (byte.TryParse(keyvalue[1], out byte iMovetype))
-                                        {
-                                            iMovetype = Math.Clamp(iMovetype, (byte)MoveType_t.MOVETYPE_NONE, (byte)MoveType_t.MOVETYPE_LAST);
-                                            player.PlayerPawn.Value.MoveType = (MoveType_t)iMovetype;
-                                            player.PlayerPawn.Value.ActualMoveType = (MoveType_t)iMovetype;
-                                            player.PlayerPawn.Value.MoveTypeUpdated();
-                                        }
-                                    }
-                                }
-                                break;
-                            case "entitytemplate":
-                                {
-                                    if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]) && string.Equals(cei.DesignerName, "env_entity_maker"))
-                                    {
-                                        cei.As<CEnvEntityMaker>()?.Template = keyvalue[1];
-                                    }
-                                }
-                                break;
-                            case "basevelocity":
-                                {
-                                    if (keyvalue.Length >= 4 && !string.IsNullOrEmpty(keyvalue[1]) && !string.IsNullOrEmpty(keyvalue[2]) && !string.IsNullOrEmpty(keyvalue[3]))
-                                    {
-                                        if (float.TryParse(keyvalue[1], out float x) && float.TryParse(keyvalue[2], out float y) && float.TryParse(keyvalue[3], out float z))
-                                        {
-                                            x = Math.Clamp(x, -4096.0f, 4096.0f);
-                                            y = Math.Clamp(y, -4096.0f, 4096.0f);
-                                            z = Math.Clamp(z, -4096.0f, 4096.0f);
-                                            var entity = cei.As<CBaseEntity>();
-                                            if (entity != null && entity.IsValid)
-                                            {
-                                                entity.BaseVelocity.X = x;
-                                                entity.BaseVelocity.Y = y;
-                                                entity.BaseVelocity.Z = z;
-                                                entity.BaseVelocityUpdated();
-                                            }
-                                        }
-                                    }
-                                }
-                                break;
-                            case "absvelocity":
-                                {
-                                    if (keyvalue.Length >= 4 && !string.IsNullOrEmpty(keyvalue[1]) && !string.IsNullOrEmpty(keyvalue[2]) && !string.IsNullOrEmpty(keyvalue[3]))
-                                    {
-                                        if (float.TryParse(keyvalue[1], out float x) && float.TryParse(keyvalue[2], out float y) && float.TryParse(keyvalue[3], out float z))
-                                        {
-                                            x = Math.Clamp(x, -4096.0f, 4096.0f);
-                                            y = Math.Clamp(y, -4096.0f, 4096.0f);
-                                            z = Math.Clamp(z, -4096.0f, 4096.0f);
-                                            var entity = cei.As<CBaseEntity>();
-                                            if (entity != null && entity.IsValid)
-                                            {
-                                                entity.Teleport(null, null, new(x, y, z));
-                                            }
-                                        }
-                                    }
-                                }
-                                break;
-                            case "target":
-                                {
-                                    if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]) && FindEntityByName(keyvalue[1]) is CEntityInstance gettarget && gettarget.IsValid)
-                                    {
-                                        var entity = cei.As<CBaseEntity>();
-                                        if (entity != null && entity.IsValid)
-                                        {
-                                            entity.Target = gettarget.Entity!.Name;
-                                        }
-                                    }
-                                }
-                                break;
-                            case "filtername":
-                                {
-                                    if (cei.DesignerName.StartsWith("trigger_") && keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]) && FindEntityByName(keyvalue[1]) is CEntityInstance gettarget && gettarget.IsValid && gettarget.DesignerName.StartsWith("filter_"))
-                                    {
-                                        var trigger = cei.As<CBaseTrigger>();
-                                        trigger?.FilterName = gettarget.Entity!.Name;
-                                        trigger?.Filter.Raw = gettarget.Entity!.EntityHandle.Raw;
-                                    }
-                                }
-                                break;
-                            case "force":
-                                {
-                                    if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]) && string.Equals(cei.DesignerName, "phys_thruster"))
-                                    {
-                                        if (float.TryParse(keyvalue[1], out float fForce))
-                                        {
-                                            cei.As<CPhysThruster>()?.Force = fForce;
-                                        }
-                                    }
-                                }
-                                break;
-                            case "gravity":
-                                {
-                                    if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]))
-                                    {
-                                        if (float.TryParse(keyvalue[1], out float fGravity))
-                                        {
-                                            var entity = cei.As<CBaseEntity>();
-                                            if (entity != null && entity.IsValid)
-                                            {
-                                                entity.GravityScale = fGravity;
-                                                entity.GravityScaleUpdated();
-                                                entity.ActualGravityScale = fGravity;
-                                                CBaseEntity_SetGravityScale_Func?.Call(entity.Address, fGravity);
-                                            }
-                                        }
-                                    }
-                                }
-                                break;
-                            case "timescale":
-                                {
-                                    if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]))
-                                    {
-                                        if (float.TryParse(keyvalue[1], out float fTimeScale))
-                                        {
-                                            var entity = cei.As<CBaseEntity>();
-                                            if (entity != null && entity.IsValid)
-                                            {
-                                                entity.TimeScale = fTimeScale;
-                                                entity.TimeScaleUpdated();
-                                            }
-                                        }
-                                    }
-                                }
-                                break;
-                            case "friction":
-                                {
-                                    if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]))
-                                    {
-                                        if (float.TryParse(keyvalue[1], out float fFriction))
-                                        {
-                                            var entity = cei.As<CBaseEntity>();
-                                            if (entity != null && entity.IsValid)
-                                            {
-                                                entity.Friction = fFriction;
-                                                entity.FrictionUpdated();
-                                            }
-                                        }
-                                    }
-                                }
-                                break;
-                            case "speed":
-                                {
-                                    var player = EntityToPlayer(cei);
-                                    if (player != null && player.IsValid && keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]))
-                                    {
-                                        if (float.TryParse(keyvalue[1], out float fSpeed))
-                                        {
-                                            if (fSpeed <= 0.0f) fSpeed = 0.001f;
-                                            var iplayer = Core.PlayerManager.GetPlayerFromController(player);
-                                            if (iplayer != null && iplayer.IsValid)
-                                                pflSpeedMod[iplayer.UserID] = fSpeed;
-                                        }
-                                    }
-                                }
-                                break;
-                            case "runspeed":
-                                {
-                                    var pawn = EntityToPawn(cei);
-                                    if (pawn != null && pawn.IsValid && keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]))
-                                    {
-                                        if (float.TryParse(keyvalue[1], out float fRunSpeed))
-                                        {
-                                            if (fRunSpeed <= 0.0f) fRunSpeed = 0.001f;
-                                            pawn.VelocityModifier = fRunSpeed;
-                                            pawn.VelocityModifierUpdated();
-                                        }
-                                    }
-                                }
-                                break;
-                            case "damage":
-                                {
-                                    if (string.Equals(cei.DesignerName, "point_hurt"))
-                                    {
-                                        if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]) && int.TryParse(keyvalue[1], out int iDamage))
-                                        {
-                                            cei.As<CPointHurt>()?.Damage = iDamage;
-                                        }
-                                    }
-                                }
-                                break;
-                            case "damagetype":
-                                {
-                                    if (string.Equals(cei.DesignerName, "point_hurt"))
-                                    {
-                                        if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]) && int.TryParse(keyvalue[1], out int iBitsDamageType))
-                                        {
-                                            cei.As<CPointHurt>()?.BitsDamageType = (DamageTypes_t)iBitsDamageType;
-                                        }
-                                    }
-                                }
-                                break;
-                            case "damageradius":
-                                {
-                                    if (string.Equals(cei.DesignerName, "point_hurt"))
-                                    {
-                                        if (keyvalue.Length >= 2 && !string.IsNullOrEmpty(keyvalue[1]) && int.TryParse(keyvalue[1], out int iDamageRadius))
-                                        {
-                                            cei.As<CPointHurt>()?.Radius = iDamageRadius;
-                                        }
-                                    }
-                                }
-                                break;
-                            case "case":
-                                {
-                                    if (string.Equals(cei.DesignerName, "logic_case"))
-                                    {
-                                        if (keyvalue.Length >= 3 && !string.IsNullOrEmpty(keyvalue[1]) && !string.IsNullOrEmpty(keyvalue[2]) && int.TryParse(keyvalue[1], out int iCase))
-                                        {
-                                            string sArgs = keyvalue[2];
-                                            for (int i = 3; i < keyvalue.Length; i++)
-                                            {
-                                                if (!string.IsNullOrEmpty(keyvalue[i]))
-                                                    sArgs += " " + keyvalue[i];
-                                            }
-                                            if (iCase >= 1 && iCase <= 32)
-                                            {
-                                                cei.As<CLogicCase>()?.Case[iCase - 1] = sArgs;
-                                            }
-                                        }
-                                    }
-                                }
-                                break;
-                        }
-                    }
-                }
-            }
-            else if (Equals(input.ToLower(), "addscore"))
-            {
-                var player = EntityToPlayer(activator);
-                if (player != null && player.IsValid && int.TryParse(value, out int iscore))
-                {
-                    player.Score += iscore;
-                    player.ScoreUpdated();
-                }
-            }
-            else if (Equals(input.ToLower(), "setmessage") && string.Equals(cei.DesignerName, "env_hudhint"))
-            {
-                if (!string.IsNullOrEmpty(value))
-                {
-                    cei.As<CEnvHudHint>()?.Message = value;
-                }
-            }
-            else if (Equals(input.ToLower(), "setmodel"))
-            {
-                if (!string.IsNullOrEmpty(value))
-                {
-                    var pawn = EntityToPawn(activator);
-                    if (pawn != null && pawn.IsValid)
-                    {
-                        pawn.SetModel(value);
-                        if (pawn.ActualMoveType > MoveType_t.MOVETYPE_OBSOLETE)
-                        {
-                            var originalVelocity = pawn.AbsVelocity;
-                            pawn.Teleport(null, null, Vector.Zero);
-                            pawn.ActualMoveType = MoveType_t.MOVETYPE_OBSOLETE;
-                            pawn.MoveType = MoveType_t.MOVETYPE_OBSOLETE;
-                            pawn.MoveTypeUpdated();
-                            var cHandle = pawn.Entity!.EntityHandle;
-
-                            Core.Scheduler.DelayBySeconds(0.02f, () =>
-                            {
-                                if (cHandle.IsValid)
-                                {
-                                    if (cHandle.Value is CCSPlayerPawn pawn && pawn.IsValid)
-                                    {
-                                        pawn.ActualMoveType = MoveType_t.MOVETYPE_WALK;
-                                        pawn.MoveType = MoveType_t.MOVETYPE_WALK;
-                                        pawn.MoveTypeUpdated();
-                                        pawn.Teleport(null, null, originalVelocity);
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Core.Logger.LogError("OnAcceptInputPre: {0} - {1}", ex.Message, ex.Source);
-        }
-    }
-
-    private CEntityInstance? FindEntityByName(string eName)
-    {
-        return Core.EntitySystem.GetAllEntities().FirstOrDefault(e => e.IsValid && e.Entity != null && e.Entity.Name.Equals(eName, StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static CCSPlayerController? EntityToPlayer(CEntityInstance? entity)
-    {
-        if (entity != null && entity.IsValid && string.Equals(entity.DesignerName, "player"))
-        {
-            var pawn = entity.As<CCSPlayerPawn>();
-            if (pawn is not null && pawn.IsValid)
-            {
-                var player = pawn.ToPlayer();
-                if (player is not null && player.IsValid && player.Controller is not null && player.Controller.IsValid)
-                {
-                    return player.Controller;
-                }
-            }
-        }
-        return null;
-    }
-
-    private static CCSPlayerPawn? EntityToPawn(CEntityInstance? entity)
-    {
-        if (entity != null && entity.IsValid && string.Equals(entity.DesignerName, "player"))
-        {
-            var pawn = entity.As<CCSPlayerPawn>();
-            if (pawn is not null && pawn.IsValid)
-            {
-                return pawn;
-            }
-        }
-        return null;
-    }
-
-    public string? TryToString(CVariant<CVariantDefaultAllocator> cVariant)
-    {
-        if (cVariant.TryGetBool(out var boolValue))
-        {
-            return $"{boolValue}";
-        }
-        else if (cVariant.TryGetChar(out var charValue))
-        {
-            return $"{charValue}";
-        }
-        else if (cVariant.TryGetInt16(out var int16Value))
-        {
-            return $"{int16Value}";
-        }
-        else if (cVariant.TryGetUInt16(out var uint16Value))
-        {
-            return $"{uint16Value}";
-        }
-        else if (cVariant.TryGetInt32(out var int32Value))
-        {
-            return $"{int32Value}";
-        }
-        else if (cVariant.TryGetUInt32(out var uint32Value))
-        {
-            return $"{uint32Value}";
-        }
-        else if (cVariant.TryGetInt64(out var int64Value))
-        {
-            return $"{int64Value}";
-        }
-        else if (cVariant.TryGetUInt64(out var uint64Value))
-        {
-            return $"{uint64Value}";
-        }
-        else if (cVariant.TryGetFloat(out var floatValue))
-        {
-            return $"{floatValue}";
-        }
-        else if (cVariant.TryGetDouble(out var doubleValue))
-        {
-            return $"{doubleValue}";
-        }
-        else if (cVariant.TryGetResourceHandle(out var resourceHandleValue))
-        {
-            return $"{resourceHandleValue}";
-        }
-        else if (cVariant.TryGetUtlStringToken(out var utlStringTokenValue))
-        {
-            return $"{utlStringTokenValue}";
-        }
-        else if (cVariant.TryGetHScript(out var hscriptValue))
-        {
-            return $"{hscriptValue}";
-        }
-        else if (cVariant.TryGetCHandle<CBaseEntity>(out var handleValue))
-        {
-            return $"{handleValue.Raw}";
-        }
-        else if (cVariant.TryGetVector2D(out var vector2DValue))
-        {
-            return $"{vector2DValue}";
-        }
-        else if (cVariant.TryGetVector(out var vectorValue))
-        {
-            return $"{vectorValue}";
-        }
-        else if (cVariant.TryGetVector4D(out var vector4DValue))
-        {
-            return $"{vector4DValue}";
-        }
-        else if (cVariant.TryGetQAngle(out var qAngleValue))
-        {
-            return $"{qAngleValue}";
-        }
-        else if (cVariant.TryGetQuaternion(out var quaternionValue))
-        {
-            return $"{quaternionValue}";
-        }
-        else if (cVariant.TryGetColor(out var colorValue))
-        {
-            return $"{colorValue}";
-        }
-        else if (cVariant.TryGetString(out var stringValue))
-        {
-            return $"{stringValue}";
-        }
-        return string.Empty;
     }
 }

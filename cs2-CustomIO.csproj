@@ -4,26 +4,28 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
-    <BaseOutputPath>../build/</BaseOutputPath>
-    <OutputPath>$(BaseOutputPath)cs2-CustomIO/</OutputPath>
-    <PublishAot>true</PublishAot>
-    <TieredPGO>true</TieredPGO>
-    <DynamicPGO>true</DynamicPGO>
-    <EnableAVX512>true</EnableAVX512>
-    <ServerGarbageCollection>true</ServerGarbageCollection>
-    <GCPauseMode>LowLatency</GCPauseMode>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <OutputPath>build/cs2-CustomIO/</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Extensions.Logging" Version="10.0.0" />
-    <PackageReference Include="SwiftlyS2.CS2" Version="1.4.10" ExcludeAssets="runtime" />
+    <Compile Include="cs2-CustomIO.cs" />
   </ItemGroup>
 
   <ItemGroup>
-    <Content Include="resources/gamedata/**/*;">
+    <PackageReference Include="SwiftlyS2.CS2" Version="1.6.0" ExcludeAssets="runtime" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="resources/gamedata/**/*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
+    <None Include="build/windows/x64/release/cs2_customio.dll" Condition="Exists('build/windows/x64/release/cs2_customio.dll')" Link="native/cs2_customio.dll">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="build/linux/x86_64/release/cs2_customio.so" Condition="Exists('build/linux/x86_64/release/cs2_customio.so')" Link="native/cs2_customio.so">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 </Project>

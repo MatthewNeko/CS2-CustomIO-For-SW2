@@ -1,0 +1,15 @@
+bin/
+obj/
+build/
+.xmake/
+.xmake-cache/
+.vs/
+*.dll
+*.so
+*.pdb
+*.lib
+*.exp
+*.obj
+*.o
+*.exe
+*.user

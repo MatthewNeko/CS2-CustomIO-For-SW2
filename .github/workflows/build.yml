@@ -1,0 +1,144 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+      - "feat/**"
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+env:
+  XMAKE_ROOT: y
+
+permissions:
+  contents: write
+
+jobs:
+  native-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+          actions-cache-folder: .xmake-cache
+          actions-cache-key: xmake-${{ runner.os }}
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Build native extension (Windows x64)
+        run: |
+          xmake f -m release -y
+          xmake build -y
+
+      - name: Upload Windows native extension
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs2_customio-windows
+          path: build/windows/x64/release/cs2_customio.dll
+          if-no-files-found: error
+
+  native-linux:
+    runs-on: ubuntu-latest
+    container:
+      image: registry.gitlab.steamos.cloud/steamrt/sniper/sdk
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+          actions-cache-folder: .xmake-cache
+          actions-cache-key: xmake-${{ runner.os }}-sniper
+
+      - name: Build native extension (Linux x86_64 SteamRT3)
+        run: |
+          xmake f -m release --cc=gcc-14 --cxx=g++-14 --ld=g++-14 --sh=g++-14 -y
+          xmake build -y
+
+      - name: Verify Linux shared library dependencies and exports
+        run: |
+          SO="build/linux/x86_64/release/cs2_customio.so"
+          test -f "$SO"
+          echo "=== readelf -d ==="
+          readelf -d "$SO"
+          if readelf -d "$SO" | grep -q "libstdc++\.so\.6"; then
+            echo "::error::Unexpected dynamic dependency on libstdc++.so.6"
+            exit 1
+          fi
+          echo "=== exported symbols ==="
+          EXPORTS="$(readelf --dyn-syms --wide "$SO" | awk '$4 == "FUNC" && $5 == "GLOBAL" && $7 != "UND" {print $8}')"
+          echo "$EXPORTS"
+          test "$EXPORTS" = "sw_extension_init"
+
+      - name: Upload Linux native extension
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs2_customio-linux
+          path: build/linux/x86_64/release/cs2_customio.so
+          if-no-files-found: error
+
+  package:
+    needs: [native-windows, native-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Download Windows native extension
+        uses: actions/download-artifact@v4
+        with:
+          name: cs2_customio-windows
+          path: build/windows/x64/release
+
+      - name: Download Linux native extension
+        uses: actions/download-artifact@v4
+        with:
+          name: cs2_customio-linux
+          path: build/linux/x86_64/release
+
+      - name: Build managed thin shell and bundle plugin
+        run: dotnet build cs2-CustomIO.csproj -c Release -v minimal
+
+      - name: Verify bundle layout and zip package
+        run: |
+          test -f build/cs2-CustomIO/cs2-CustomIO.dll
+          test -f build/cs2-CustomIO/resources/gamedata/signatures.jsonc
+          test -f build/cs2-CustomIO/native/cs2_customio.dll
+          test -f build/cs2-CustomIO/native/cs2_customio.so
+          cd build
+          zip -r cs2-CustomIO-all.zip cs2-CustomIO
+
+      - name: Upload plugin package
+        uses: actions/upload-artifact@v4
+        with:
+          name: cs2-CustomIO-all
+          path: build/cs2-CustomIO-all.zip
+          if-no-files-found: error
+
+      - name: Attach package to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/cs2-CustomIO-all.zip
