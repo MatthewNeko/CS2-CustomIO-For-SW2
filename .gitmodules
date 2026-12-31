@@ -1,0 +1,3 @@
+[submodule "third_party/swiftlys2-extension-sdk"]
+	path = third_party/swiftlys2-extension-sdk
+	url = https://github.com/swiftly-solution/swiftlys2-extension-sdk.git
